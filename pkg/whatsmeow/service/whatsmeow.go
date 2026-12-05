@@ -130,6 +130,10 @@ type MyClient struct {
 	loggerWrapper      *logger_wrapper.LoggerManager
 	qrcodeCount        int
 	passkeyCeremony    *ceremony.Store
+	// done is closed when this client's StartClient loop ends, to stop the
+	// goroutines started for it (presence updates).
+	done     chan struct{}
+	doneOnce sync.Once
 }
 
 func (mycli *MyClient) persistMessageAsync(message message_model.Message) {
@@ -174,42 +178,41 @@ type ProxyConfig struct {
 func (w whatsmeowService) ReconnectClient(instanceId string) error {
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting reconnection process - simulating restart", instanceId)
 
-	// Passo 1: Limpar conexão existente se houver
-	if client, exists := w.clientPointer[instanceId]; exists {
+	// Step 1: take the current client out of the maps FIRST. Its StartClient
+	// loop then sees that it has been superseded and exits without restarting
+	// (see retireClient). Before, the kill was sent while nobody was receiving,
+	// got dropped, and the old loop lived on as a zombie.
+	mapsMu.Lock()
+	client := w.clientPointer[instanceId]
+	mycli := w.myClientPointer[instanceId]
+	killChan := w.killChannel[instanceId]
+	delete(w.clientPointer, instanceId)
+	delete(w.myClientPointer, instanceId)
+	delete(w.killChannel, instanceId)
+	mapsMu.Unlock()
+
+	if client != nil {
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Disconnecting existing client", instanceId)
 
-		// Desconectar o cliente WebSocket
+		// Remove the handler before disconnecting so this client cannot fire
+		// another Disconnected -> ReconnectClient.
+		if mycli != nil && mycli.eventHandlerID != 0 {
+			client.RemoveEventHandler(mycli.eventHandlerID)
+			w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Event handler removed", instanceId)
+		}
+
 		if client.IsConnected() {
 			client.Disconnect()
 			w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] WebSocket disconnected", instanceId)
 		}
-
-		// Remover event handler se existir
-		if mycli, ok := w.myClientPointer[instanceId]; ok {
-			if mycli.eventHandlerID != 0 {
-				client.RemoveEventHandler(mycli.eventHandlerID)
-				w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Event handler removed", instanceId)
-			}
-		}
 	}
 
-	// Passo 2: Limpar todos os recursos da instância
+	// Step 2: wake the old loop so it exits now. The channel is buffered, so
+	// the signal is not lost if the loop is not in its select right now.
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Cleaning up resources", instanceId)
-
-	// Enviar sinal de kill se o canal existir
-	if killChan, exists := w.killChannel[instanceId]; exists {
-		select {
-		case killChan <- true:
-			w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Kill signal sent", instanceId)
-		default:
-			// Canal pode estar bloqueado, continua
-		}
+	if killChan != nil && trySendKill(killChan) {
+		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Kill signal sent", instanceId)
 	}
-
-	// Remover das estruturas
-	delete(w.clientPointer, instanceId)
-	delete(w.myClientPointer, instanceId)
-	delete(w.killChannel, instanceId)
 
 	// Limpar cache de userInfo para esta instância
 	if instance, err := w.instanceRepository.GetInstanceByID(instanceId); err == nil {
@@ -390,7 +393,10 @@ func (w whatsmeowService) beginStart(id string) bool {
 	if starting[id] {
 		return false
 	}
-	if c := w.clientPointer[id]; c != nil && c.IsConnected() {
+	mapsMu.RLock()
+	c := w.clientPointer[id]
+	mapsMu.RUnlock()
+	if c != nil && c.IsConnected() {
 		return false
 	}
 	starting[id] = true
@@ -401,6 +407,156 @@ func endStart(id string) {
 	startingMu.Lock()
 	delete(starting, id)
 	startingMu.Unlock()
+}
+
+// ============================================================================
+// Zombie client loops — what turned one dropped socket into a QR storm and,
+// on 2026-12-04, into "fatal error: concurrent map writes".
+//
+// Every StartClient ends in a loop that waits for a kill signal. That loop
+// used to re-read w.killChannel[id] on every turn instead of holding its own
+// channel, and ReconnectClient sent its kill without blocking while the loop
+// was asleep in `default: time.Sleep`, so the kill was dropped and the old
+// loop never exited. Each reconnect left one more loop behind, all of them
+// reading the NEW instance's channel. The next kill — a QR timeout from an
+// old client, a LoggedOut, a Logout — was taken by whichever loop got there
+// first: a zombie that deleted the live client from the maps and started yet
+// another client for the same number. WhatsApp answered with StreamReplaced,
+// the replaced client emitted Disconnected, Disconnected called
+// ReconnectClient, and the circle closed. All of those goroutines wrote to the
+// same plain maps at the same time until the runtime aborted the process.
+//
+// The fix:
+//   - each loop holds the channel it was started with and leaves as soon as
+//     it is no longer the instance's current client (myClientPointer[id] no
+//     longer points to its MyClient), disconnecting only its own socket and
+//     never restarting anything;
+//   - only the current client may send a kill (signalKill), so an old
+//     client's QR timeout or logout can no longer kill a fresh session;
+//   - an old client's Disconnected no longer triggers ReconnectClient nor
+//     marks the instance disconnected in the database;
+//   - kill channels are buffered, sends never block and never panic on a
+//     closed channel;
+//   - every write to the three maps in this file goes through mapsMu.
+//
+// Known gap: other packages (instance, sendMessage, chat, ...) still read and
+// write these maps without mapsMu. Guarding them means routing ~80 call sites
+// through accessors; left for a separate change.
+// ============================================================================
+
+// mapsMu guards clientPointer, myClientPointer and killChannel for the code
+// in this file. Hold it only around map operations, never around a call into
+// whatsmeow (Disconnect, RemoveEventHandler, ...), which can call back into
+// our event handler.
+var mapsMu sync.RWMutex
+
+// trySendKill sends a kill signal without blocking. It returns false when a
+// kill is already pending (buffer full) or the channel was closed by an
+// instance deletion — a send on a closed channel would panic.
+func trySendKill(ch chan bool) (sent bool) {
+	defer func() {
+		if recover() != nil {
+			sent = false
+		}
+	}()
+	select {
+	case ch <- true:
+		return true
+	default:
+		return false
+	}
+}
+
+// isCurrentClient reports whether mycli is still the instance's live client.
+func isCurrentClient(myClients map[string]*MyClient, id string, mycli *MyClient) bool {
+	mapsMu.RLock()
+	defer mapsMu.RUnlock()
+	return myClients[id] == mycli
+}
+
+// ownKillChannel returns the instance's kill channel, creating a buffered one
+// if none is registered (the instance service deletes it in some paths).
+func (w whatsmeowService) ownKillChannel(id string) chan bool {
+	mapsMu.Lock()
+	defer mapsMu.Unlock()
+	ch := w.killChannel[id]
+	if ch == nil {
+		ch = make(chan bool, 1)
+		w.killChannel[id] = ch
+	}
+	return ch
+}
+
+// followKillChannel is called by the current client's loop on every tick. If
+// StartInstance or the instance service swapped in a new channel, the loop
+// follows it so kills sent there still reach it; if the entry was deleted,
+// the loop registers its own channel again.
+func (w whatsmeowService) followKillChannel(id string, mine chan bool) chan bool {
+	mapsMu.Lock()
+	defer mapsMu.Unlock()
+	ch := w.killChannel[id]
+	if ch == nil {
+		w.killChannel[id] = mine
+		return mine
+	}
+	return ch
+}
+
+// releaseClient removes this client from the maps, but only the entries that
+// still point to it: a newer client for the same instance must not lose them.
+func (w whatsmeowService) releaseClient(id string, client *whatsmeow.Client, mycli *MyClient) {
+	mapsMu.Lock()
+	defer mapsMu.Unlock()
+	if w.clientPointer[id] == client {
+		delete(w.clientPointer, id)
+	}
+	if w.myClientPointer[id] == mycli {
+		delete(w.myClientPointer, id)
+	}
+}
+
+// retireClient ends a loop whose client is no longer the instance's current
+// one: it drops whatever map entries still point to it, detaches the event
+// handler (so its socket closing cannot fire Disconnected -> ReconnectClient)
+// and closes its own socket. It never restarts anything.
+func (w whatsmeowService) retireClient(id string, client *whatsmeow.Client, mycli *MyClient, why string) {
+	w.loggerWrapper.GetLogger(id).LogWarn("[%s] Retiring superseded client loop (%s)", id, why)
+	w.releaseClient(id, client, mycli)
+	if mycli.eventHandlerID != 0 {
+		client.RemoveEventHandler(mycli.eventHandlerID)
+	}
+	if client.IsConnected() {
+		client.Disconnect()
+	}
+	mycli.stopBackground()
+}
+
+// stopBackground stops goroutines tied to this client (presence updates).
+func (mycli *MyClient) stopBackground() {
+	mycli.doneOnce.Do(func() { close(mycli.done) })
+}
+
+// isCurrent reports whether this MyClient is still the instance's live client.
+func (mycli *MyClient) isCurrent() bool {
+	return isCurrentClient(mycli.myClientPointer, mycli.userID, mycli)
+}
+
+// signalKill asks this client's StartClient loop to tear down and restart it.
+// Only the current client may do so: a kill from a client that has already
+// been replaced would land on the new session.
+func (mycli *MyClient) signalKill(why string) {
+	id := mycli.userID
+	mapsMu.RLock()
+	current := mycli.myClientPointer[id] == mycli
+	ch := mycli.killChannel[id]
+	mapsMu.RUnlock()
+	if !current {
+		mycli.loggerWrapper.GetLogger(id).LogWarn("[%s] %s from a superseded client — kill not sent", id, why)
+		return
+	}
+	if ch == nil || !trySendKill(ch) {
+		mycli.loggerWrapper.GetLogger(id).LogWarn("[%s] %s — kill already pending or channel gone", id, why)
+	}
 }
 
 func (w whatsmeowService) StartClient(cd *ClientData) {
@@ -496,7 +652,9 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	clientLog := waLog.Stdout("Client", minLevel, true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 
+	mapsMu.Lock()
 	w.clientPointer[cd.Instance.Id] = client
+	mapsMu.Unlock()
 
 	if cd.IsProxy {
 		var proxyConfig ProxyConfig
@@ -579,12 +737,15 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		loggerWrapper:      w.loggerWrapper,
 		qrcodeCount:        0,
 		passkeyCeremony:    w.passkeyCeremony,
+		done:               make(chan struct{}),
 	}
 
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
 
 	// Armazena o MyClient no map para permitir atualizações posteriores
+	mapsMu.Lock()
 	w.myClientPointer[cd.Instance.Id] = mycli
+	mapsMu.Unlock()
 
 	if client.Store.ID != nil {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Already logged in with JID: %s", cd.Instance.Id, client.Store.ID.String())
@@ -661,14 +822,42 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	// re-enters StartClient from inside this loop.
 	endStart(cd.Instance.Id)
 
+	// This loop holds its own channel (see "Zombie client loops" above) and
+	// checks every tick that it is still the instance's current client.
+	killCh := w.ownKillChannel(cd.Instance.Id)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
 	for {
 		select {
-		case <-w.killChannel[cd.Instance.Id]:
+		case _, open := <-killCh:
+			if !open {
+				// Closed by an instance deletion: stop, never restart.
+				w.retireClient(cd.Instance.Id, client, mycli, "kill channel closed")
+				return
+			}
+			if !mycli.isCurrent() {
+				w.retireClient(cd.Instance.Id, client, mycli, "kill received after being replaced")
+				return
+			}
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Received kill signal for user '%s'", cd.Instance.Id)
-			client.Disconnect()
 
-			delete(w.clientPointer, cd.Instance.Id)
-			delete(w.myClientPointer, cd.Instance.Id)
+			// Give up ownership first, so anything this client still emits while
+			// going down (Disconnected, a late QR timeout) is ignored.
+			w.releaseClient(cd.Instance.Id, client, mycli)
+			if mycli.eventHandlerID != 0 {
+				client.RemoveEventHandler(mycli.eventHandlerID)
+			}
+			client.Disconnect()
+			mycli.stopBackground()
+
+			// Drop a second kill that may have queued up behind this one (e.g.
+			// LoggedOut right after a QR timeout): the restarted client below
+			// shares this channel and must not be killed by it.
+			select {
+			case <-killCh:
+			default:
+			}
 
 			// Limpar cache de userInfo para esta instância
 			w.userInfoCache.Delete(cd.Instance.Token)
@@ -715,10 +904,15 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 
 			// restart client
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Restarting client", cd.Instance.Id)
+			ticker.Stop() // the restart below runs inside this frame
 			w.StartClient(cd)
 			return
-		default:
-			time.Sleep(1000 * time.Millisecond)
+		case <-ticker.C:
+			if !mycli.isCurrent() {
+				w.retireClient(cd.Instance.Id, client, mycli, "replaced by a newer client")
+				return
+			}
+			killCh = w.followKillChannel(cd.Instance.Id, killCh)
 		}
 	}
 }
@@ -743,9 +937,11 @@ func schedulePresenceUpdates(mycli *MyClient) {
 			randomInterval := time.Duration(1+rand.Intn(3)) * time.Hour
 			ticker = time.NewTicker(randomInterval)
 
-		case <-mycli.killChannel[mycli.userID]:
-			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Received kill signal, stopping presence updates", mycli.userID)
-			return // Encerra a goroutine quando receber sinal de kill
+		case <-mycli.done:
+			// Used to receive from the kill channel, which stole kill signals
+			// meant for the StartClient loop. It now stops when that loop ends.
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Client stopped, stopping presence updates", mycli.userID)
+			return
 		}
 	}
 }
@@ -893,10 +1089,10 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 // clientPointer/myClientPointer/killChannel maps itself — those are unsynchronized
 // service-wide maps and this runs in the handleQRCodes goroutine; doing the
 // delete()s here (concurrent with other instances' goroutines and the whatsmeow
-// dispatch) risks a `fatal error: concurrent map writes`. The kill-channel send
-// is blocking (like the original GetQRChannel timeout branch) so the signal is
-// never dropped and the socket can't be orphaned. Cleanup happens in the
-// StartClient goroutine, the single writer of those maps for this instance.
+// dispatch) risks a `fatal error: concurrent map writes`. The kill goes through
+// signalKill: buffered, non-blocking, and only from the instance's current
+// client, so a stale client's QR timeout cannot kill a newer session. Cleanup
+// happens in the StartClient goroutine (see "Zombie client loops").
 // If reason is non-empty it is included in the QRTimeout payload (max-count path).
 func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	instanceID := mycli.userID
@@ -937,9 +1133,7 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	// maps (it is the single writer for this instance). Blocking send mirrors
 	// the original timeout branch so the signal is never dropped.
 	mycli.loggerWrapper.GetLogger(instanceID).LogWarn("[%s] QR timeout — signaling kill channel", instanceID)
-	if killChan, exists := mycli.killChannel[instanceID]; exists {
-		killChan <- true
-	}
+	mycli.signalKill("QR timeout")
 }
 
 func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
@@ -1986,7 +2180,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 
 		// Agora mata o canal DEPOIS de enviar o evento
-		mycli.killChannel[mycli.userID] <- true
+		mycli.signalKill("LoggedOut")
 	case *events.ChatPresence:
 		doWebhook = true
 		postMap["event"] = "ChatPresence"
@@ -2056,6 +2250,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 	case *events.Disconnected:
+		// A client that has already been replaced (StreamReplaced after a newer
+		// client took the session over, or one being retired) must not mark the
+		// instance disconnected, tell the CRM it dropped, or restart the live
+		// client — that is how one drop used to snowball into a storm.
+		if !mycli.isCurrent() {
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Disconnected from a superseded client — ignored", mycli.userID)
+			return
+		}
 		doWebhook = true
 		postMap["event"] = "Disconnected"
 
@@ -2471,7 +2673,12 @@ func (w whatsmeowService) StartInstance(instanceId string) error {
 		}
 	}
 
-	w.killChannel[instance.Id] = make(chan bool)
+	// Buffered so a kill is never lost while the loop is busy. A loop that is
+	// already running for this instance follows the new channel on its next
+	// tick (followKillChannel).
+	mapsMu.Lock()
+	w.killChannel[instance.Id] = make(chan bool, 1)
+	mapsMu.Unlock()
 
 	clientData := &ClientData{
 		Instance:      instance,
@@ -2772,7 +2979,9 @@ func (w whatsmeowService) UpdateInstanceSettings(instanceId string) error {
 	}
 
 	// Verifica se o MyClient existe
+	mapsMu.RLock()
 	myClient, exists := w.myClientPointer[instanceId]
+	mapsMu.RUnlock()
 	if !exists {
 		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] MyClient not found in runtime, instance may not be connected", instanceId)
 		return fmt.Errorf("instance %s not found in runtime", instanceId)
@@ -2831,7 +3040,9 @@ func (w whatsmeowService) UpdateInstanceAdvancedSettings(instanceId string) erro
 	}
 
 	// Verifica se o MyClient existe
+	mapsMu.RLock()
 	myClient, exists := w.myClientPointer[instanceId]
+	mapsMu.RUnlock()
 	if !exists {
 		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] MyClient not found in runtime, instance may not be connected", instanceId)
 		return fmt.Errorf("instance %s not found in runtime", instanceId)
@@ -2850,28 +3061,29 @@ func (w whatsmeowService) ClearInstanceCache(instanceId string, token string) er
 	// Limpar userInfoCache
 	w.userInfoCache.Delete(token)
 
-	// Limpar myClientPointer se existir
-	if _, exists := w.myClientPointer[instanceId]; exists {
-		delete(w.myClientPointer, instanceId)
+	mapsMu.Lock()
+	_, hadMyClient := w.myClientPointer[instanceId]
+	_, hadClient := w.clientPointer[instanceId]
+	killChan := w.killChannel[instanceId]
+	delete(w.myClientPointer, instanceId)
+	delete(w.clientPointer, instanceId)
+	delete(w.killChannel, instanceId)
+	mapsMu.Unlock()
+
+	if hadMyClient {
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] MyClient pointer cleared", instanceId)
 	}
-
-	// Limpar clientPointer se existir
-	if _, exists := w.clientPointer[instanceId]; exists {
-		delete(w.clientPointer, instanceId)
+	if hadClient {
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Client pointer cleared", instanceId)
 	}
 
-	// Limpar killChannel se existir
-	if killChan, exists := w.killChannel[instanceId]; exists {
-		select {
-		case killChan <- true:
-			// Canal recebeu o sinal
-		default:
-			// Canal pode estar bloqueado, apenas fecha
-		}
-		close(killChan)
-		delete(w.killChannel, instanceId)
+	// Closing the channel tells the instance's loop to stop for good (no
+	// restart). Recover in case another path already closed it.
+	if killChan != nil {
+		func() {
+			defer func() { _ = recover() }()
+			close(killChan)
+		}()
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Kill channel cleared", instanceId)
 	}
 
@@ -2937,7 +3149,9 @@ func (w *whatsmeowService) PasskeyCeremonyStore() *ceremony.Store {
 // SubmitPasskeyResponse forwards the browser's WebAuthn assertion to WhatsApp
 // for the given instance. Called by POST /passkey-ceremony/{token}/response.
 func (w *whatsmeowService) SubmitPasskeyResponse(instanceId string, resp *types.WebAuthnResponse) error {
+	mapsMu.RLock()
 	client, ok := w.clientPointer[instanceId]
+	mapsMu.RUnlock()
 	if !ok || client == nil {
 		return fmt.Errorf("no active client for instance %s", instanceId)
 	}
@@ -2956,7 +3170,9 @@ func (w *whatsmeowService) SubmitPasskeyResponse(instanceId string, resp *types.
 // ConfirmPasskey finishes the pairing after the user verified the code.
 // Called by POST /passkey-ceremony/{token}/confirm.
 func (w *whatsmeowService) ConfirmPasskey(instanceId string) error {
+	mapsMu.RLock()
 	client, ok := w.clientPointer[instanceId]
+	mapsMu.RUnlock()
 	if !ok || client == nil {
 		return fmt.Errorf("no active client for instance %s", instanceId)
 	}
